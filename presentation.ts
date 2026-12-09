@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Tool } from "@earendil-works/pi-ai";
+import type { SystemMessage, Tool } from "@earendil-works/pi-ai";
 import {
-    createCodemodeExtension,
+    createCodemodeExtension, createToolSearchExtension,
     type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionFactory, type ToolDefinition, type ToolInfo, type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import { FIND_TOOLS, isIndirect, isRecord, LOAD_TOOLS } from "./catalog.ts";
@@ -11,72 +11,135 @@ export type PrepareLoadout = NonNullable<ToolDefinition["prepareLoadout"]>;
 type PairDefinition = Pick<ToolDefinition, "name" | "parameters" | "description" | "exposure" | "reachesTools">;
 type RecordedTool = PairDefinition & { sourcePath: string };
 type RenderProbeTool = Pick<ToolDefinition, "name" | "label" | "parameters" | "description" | "outputSchema">;
+type SectionTool = Pick<ToolInfo, "name" | "description" | "parameters" | "outputSchema" | "promptGuidelines" | "exposure" | "namespace">;
+type RenderSection = (tools: readonly SectionTool[], active: ReadonlySet<string>) => string | undefined;
+type CapturedCodemode = { definition: ToolDefinition; renderSection: RenderSection };
 
 const CODEMODE = "codemode";
+const MCP_SECTION = "mcp_servers";
+const MCP_MENTION = /\bMCP\b/;
+const SECTION_REFERENCE = ", and the tools and namespaces in the `codemode` section";
 const LOAD_GUIDANCE = "To get schemas for the tools you intend to use, pass only their exact names to load_tools.";
-const NESTED_HEADING = "\n\nNested tools:";
-const DISCOVERY_IDENTIFIERS = [/\bALL_TOOLS\b/, /\bsearchTools\b/, /\bdescribeTool\b/, /\bdescribeNamespace\b/];
+const NAMESPACE_HEADING = "Namespaces of tools scripts can call; a namespace is not a tool:";
+const NAMESPACE_PREFIX = "Namespaces of tools scripts can call";
+const API_CALL = /\bapi\s*\(/;
+const SECTION_HEADING = /^### `([^`]+)`(?: \(`([^`]+)`\))?$/gm;
 export const INCOMPATIBLE_DISCOVERY = "pi-tool-discovery disabled: incompatible Pi discovery definitions.";
 
-function discoveryBullet(description: string): string | undefined {
-    const globals = description.split("\n\n").find((section) => section.startsWith("Globals:\n"));
-    const bullets = globals?.split("\n").filter((line) => line.startsWith("- ") && DISCOVERY_IDENTIFIERS.every((id) => id.test(line)));
-    return bullets?.length === 1 ? bullets[0] : undefined;
+function incompatible(): never {
+    throw new Error(INCOMPATIBLE_DISCOVERY);
 }
 
-async function captureDefinition(pi: ExtensionAPI, factory: ExtensionFactory, name: string): Promise<ToolDefinition> {
+function onlyLine(text: string, matches: (line: string) => boolean): string | undefined {
+    const lines = text.split("\n").filter(matches);
+    return lines.length === 1 ? lines[0] : undefined;
+}
+
+async function captureCodemode(pi: ExtensionAPI, factory: ExtensionFactory): Promise<CapturedCodemode> {
+    // 2026-12-09 (Pi 1.9.0): codemode writes its `codemode` prompt section from before_agent_start. Capture that handler
+    // and run it against a chosen tool view to let Pi render the section.
     const definitions: ToolDefinition[] = [];
+    const handlers: unknown[] = [];
+    let view: { tools: readonly SectionTool[]; active: readonly string[] } | undefined;
     const captureApi = new Proxy({} as ExtensionAPI, {
         get(_target, key) {
             if (key === "registerTool") return (definition: ToolDefinition) => { definitions.push(definition); };
             if (key === "getSettings") return () => pi.getSettings();
-            throw new Error(INCOMPATIBLE_DISCOVERY);
+            if (key === "on") return (event: string, handler: unknown) => { if (event === "before_agent_start") handlers.push(handler); };
+            if (key === "getAllTools") return () => view?.tools ?? incompatible();
+            if (key === "getActiveTools") return () => view?.active ?? incompatible();
+            return incompatible();
         },
-        set() {
-            throw new Error(INCOMPATIBLE_DISCOVERY);
-        },
+        set: incompatible,
     });
     await factory(captureApi);
-    const definition = definitions.find((tool) => tool.name === name);
+    const definition = definitions.find((tool) => tool.name === CODEMODE);
+    const [handler] = handlers;
     if (definition?.exposure !== "model-only" || !isRecord(definition.parameters) || definition.parameters.type !== "object" ||
-        typeof definition.description !== "string" || !definition.description) throw new Error(INCOMPATIBLE_DISCOVERY);
+        typeof definition.description !== "string" || !definition.description || handlers.length !== 1 || typeof handler !== "function") incompatible();
+    const renderSection: RenderSection = (tools, active) => {
+        const sections: Record<string, unknown> = {};
+        view = { tools, active: [...active, CODEMODE] };
+        try {
+            if (handler({ type: "before_agent_start", systemPromptOptions: { sections } }) !== undefined) incompatible();
+        } finally {
+            view = undefined;
+        }
+        const section = sections[CODEMODE];
+        if (section !== undefined && typeof section !== "string") incompatible();
+        return section;
+    };
+    return { definition, renderSection };
+}
+
+async function captureToolSearch(): Promise<ToolDefinition> {
+    const definitions: ToolDefinition[] = [];
+    const captureApi = new Proxy({} as ExtensionAPI, {
+        get(_target, key) {
+            return key === "registerTool" ? (definition: ToolDefinition) => { definitions.push(definition); } : incompatible();
+        },
+        set: incompatible,
+    });
+    await createToolSearchExtension()(captureApi);
+    const [definition] = definitions;
+    if (definitions.length !== 1 || definition.name !== "tool_search" || typeof definition.description !== "string") incompatible();
     return definition;
+}
+
+function asSectionTool(tool: RenderProbeTool | ToolLoadout["callable"][number]): SectionTool {
+    const { name, description, parameters, outputSchema } = tool;
+    return { name, description, parameters, outputSchema, exposure: "direct" };
+}
+
+/** Pi's script key for each tool, read from the `### \`key\` (\`name\`)` headings of a rendered section. */
+function scriptKeys(renderSection: RenderSection, tools: readonly SectionTool[]): Map<string, string> {
+    const section = renderSection(tools, new Set(tools.map(({ name }) => name))) ?? "";
+    return new Map([...section.matchAll(SECTION_HEADING)].map(([, key, name]) => [name ?? key, key]));
+}
+
+function hasPairDeclarations(section: string, tools: readonly Pick<SectionTool, "name" | "description">[]): boolean {
+    const entries = section.split(/^### /m);
+    return [FIND_TOOLS, LOAD_TOOLS].every((name) => {
+        const tool = tools.find((entry) => entry.name === name);
+        return tool !== undefined && entries.some((entry) => entry.startsWith(`\`${name}\`\n${tool.description.trim()}\n\n`) &&
+            entry.includes(`\ndeclare const tools: { ${name}(args: `));
+    });
 }
 
 async function captureDiscoveryDefinitions(pi: ExtensionAPI, definitions: readonly RenderProbeTool[]) {
     try {
-        const codemode = await captureDefinition(pi, createCodemodeExtension(), CODEMODE);
-        const direct = await captureDefinition(pi, createCodemodeExtension({ mode: "on" }), CODEMODE);
-        const isolated = await captureDefinition(pi, createCodemodeExtension({ mode: "only", inlineBudget: Number.MAX_SAFE_INTEGER }), CODEMODE);
-        const bullet = discoveryBullet(baseCodemode(codemode.description));
-        const render = codemode.prepareLoadout;
-        const renderDirect = direct.prepareLoadout;
-        const renderIsolated = isolated.prepareLoadout;
-        if (!bullet || typeof render !== "function" || typeof renderDirect !== "function" || typeof renderIsolated !== "function") {
-            throw new Error(INCOMPATIBLE_DISCOVERY);
-        }
-        const tools = definitions.map(({ name, label, parameters, description, outputSchema }) => ({
-            name, label, parameters, description, outputSchema,
-            async execute(): Promise<never> { throw new Error(INCOMPATIBLE_DISCOVERY); },
-        }));
-        const probe: ToolLoadout = {
-            declared: tools, callable: tools, registered: tools,
-            getExposure: () => "direct",
-            getNamespace: () => undefined,
-            getPromptGuidelines: () => [],
-        };
-        if (!renderPairedCatalog(renderIsolated, probe, `\n\n${LOAD_GUIDANCE}`)) throw new Error(INCOMPATIBLE_DISCOVERY);
+        const native = await captureCodemode(pi, createCodemodeExtension());
+        const direct = await captureCodemode(pi, createCodemodeExtension({ mode: "on" }));
+        const isolated = await captureCodemode(pi, createCodemodeExtension({ mode: "only", inlineBudget: 0 }));
+        const apiLine = onlyLine(native.definition.description, (line) => API_CALL.test(line));
+        const renderDirect = direct.definition.prepareLoadout;
+        if (!apiLine || typeof renderDirect !== "function" || native.definition.description.split(SECTION_REFERENCE).length !== 2) incompatible();
+        const toolSearch = await captureToolSearch();
+        // 2026-12-09 (Pi 1.9.0): tool_search's description tells the model to find MCP tools with it, not with find_tools.
+        const toolSearchDescription = toolSearch.description.split("\n\n").filter((paragraph) => !MCP_MENTION.test(paragraph)).join("\n\n");
+        if (!toolSearchDescription) incompatible();
+        const tools = definitions.map(asSectionTool);
+        const withSuffix = tools.map((tool) => tool.name === FIND_TOOLS ? { ...tool, description: `${tool.description}\n\n${LOAD_GUIDANCE}` } : tool);
+        const namespaced = { ...tools[0], name: "mcp__probe__tool", namespace: { name: "mcp__probe", description: "Probe server." } };
+        const section = isolated.renderSection([...withSuffix, namespaced], new Set([...tools.map(({ name }) => name), namespaced.name])) ?? "";
+        const namespaceHeading = onlyLine(section, (line) => line.startsWith(NAMESPACE_PREFIX));
+        if (!hasPairDeclarations(section, withSuffix) || !namespaceHeading || !API_CALL.test(namespaceHeading)) incompatible();
         const shadowed = [...tools, ...tools.map((tool) => ({ ...tool, name: tool.name.replace("_", "-") }))];
-        const collisions = findScriptCollisions(renderDirect, { ...probe, callable: shadowed }, [FIND_TOOLS, LOAD_TOOLS]);
-        if (collisions?.keys.size !== tools.length) throw new Error(INCOMPATIBLE_DISCOVERY);
-        return { codemode, bullet, render, renderDirect, renderIsolated };
+        const keys = scriptKeys(isolated.renderSection, shadowed);
+        if (shadowed.some(({ name }) => keys.get(name) !== name.replace("-", "_"))) incompatible();
+        return {
+            codemode: native.definition, apiLine, namespaceHeading, toolSearch, toolSearchDescription,
+            renderNative: native.renderSection, renderIsolated: isolated.renderSection, renderDirect,
+        };
     } catch {
-        throw new Error(INCOMPATIBLE_DISCOVERY);
+        incompatible();
     }
 }
 
+type Builtins = Awaited<ReturnType<typeof captureDiscoveryDefinitions>>;
 type Addition = { tool: Tool; messageIndex: number; additionIndex: number };
 type DeclarationReference = Pick<ToolDefinition, "name" | "parameters" | "description" | "constrainedSampling">;
+type Collisions = { keys: Set<string>; ambiguous: Map<string, ToolLoadout["callable"][number]>; descriptions: Readonly<Record<string, string>> | undefined };
 
 function replayDeclarations(messages: ContextWithSystemEvent["messages"]): Map<string, Addition> {
     const declarations = new Map<string, Addition>();
@@ -86,6 +149,17 @@ function replayDeclarations(messages: ContextWithSystemEvent["messages"]): Map<s
         message.toolsAdded?.forEach((tool, additionIndex) => declarations.set(tool.name, { tool, messageIndex, additionIndex }));
     });
     return declarations;
+}
+
+/** Index of the system message whose `codemode` section is in effect: the first one set after the last removal. */
+function sectionCarrier(messages: ContextWithSystemEvent["messages"]): number | undefined {
+    let carrier: number | undefined;
+    messages.forEach((message, index) => {
+        if (message.role !== "system" || !message.sections || !Object.hasOwn(message.sections, CODEMODE)) return;
+        if (message.sections[CODEMODE] === null) carrier = undefined;
+        else carrier ??= index;
+    });
+    return carrier;
 }
 
 function jsonValue(value: unknown): unknown {
@@ -110,92 +184,66 @@ function matchesRegistration(live: ToolInfo | undefined, recorded: RecordedTool)
         live.parameters === recorded.parameters && live.description === recorded.description && live.exposure === "direct" && recorded.exposure === "direct";
 }
 
-function extractCatalog(description: string | undefined): string {
-    if (typeof description !== "string") return "";
-    const start = description.indexOf(NESTED_HEADING);
-    return start < 0 ? "" : description.slice(start + NESTED_HEADING.length).trim();
-}
-
-function isPairName(name: string): boolean {
-    return name === FIND_TOOLS || name === LOAD_TOOLS;
-}
-
-function renderPairedCatalog(render: PrepareLoadout, loadout: ToolLoadout, suffix: string): string | undefined {
-    const callable = loadout.callable.filter(({ name }) => isPairName(name)).map((tool) =>
-        tool.name === FIND_TOOLS ? { ...tool, description: tool.description + suffix } : tool);
-    const catalog = extractCatalog(render({ ...loadout, callable })?.descriptions?.[CODEMODE]);
-    const sections = catalog.split(/^### /m);
-    for (const name of [FIND_TOOLS, LOAD_TOOLS]) {
-        const tool = callable.find((entry) => entry.name === name);
-        if (!tool || !sections.some((section) => section.startsWith(`\`${name}\`\n${tool.description.trim()}\n\n`) &&
-            section.includes(`\ndeclare const tools: { ${name}(args: `))) return;
-    }
-    return catalog;
-}
-
-function findScriptCollisions(render: PrepareLoadout, loadout: ToolLoadout, names: readonly string[]) {
+function findScriptCollisions(builtins: Builtins, loadout: ToolLoadout, names: readonly string[]): Collisions | undefined {
     // Probe only names with the same literal prefix and suffix. Let Pi render their script keys.
     const parts = names.map((name) => name.split("_"));
     const candidates = loadout.callable.filter(({ name }) => parts.some(([prefix, suffix]) => name.startsWith(prefix) && name.endsWith(suffix)));
     if (candidates.every(({ name }) => names.includes(name))) return;
-    const descriptions = render({ ...loadout, declared: candidates, callable: candidates, getExposure: () => "direct" })?.descriptions;
+    const keysByName = scriptKeys(builtins.renderIsolated, candidates.map(asSectionTool));
     const keys = new Set<string>();
     const ambiguous = new Map<string, ToolLoadout["callable"][number]>();
     for (const tool of candidates) {
-        for (const key of names) {
-            if (key !== tool.name && descriptions?.[tool.name]?.startsWith(`${tool.description.trim()}\n\nCodemode: \`tools.${key}(args)\``)) {
-                keys.add(key);
-                ambiguous.set(tool.name, tool);
-            }
+        const key = keysByName.get(tool.name);
+        if (key !== undefined && key !== tool.name && names.includes(key)) {
+            keys.add(key);
+            ambiguous.set(tool.name, tool);
         }
     }
     if (keys.size === 0) return;
     for (const tool of candidates) if (keys.has(tool.name)) ambiguous.set(tool.name, tool);
+    const descriptions = builtins.renderDirect({ ...loadout, declared: candidates, callable: candidates, getExposure: () => "direct" })?.descriptions;
     return { keys, ambiguous, descriptions };
 }
 
-function baseCodemode(description: string): string {
-    return description.split(NESTED_HEADING, 1)[0];
-}
-
-function withCatalog(base: string, catalog: string): string {
-    return catalog ? `${base}${NESTED_HEADING}\n\n${catalog}` : base;
+function projectMessages(
+    messages: ContextWithSystemEvent["messages"], projectAddition: (addition: Addition) => Tool, codemodeSection: string | undefined, omitMcpSection: boolean,
+): ContextWithSystemEvent["messages"] {
+    // 2026-12-09 (Pi 1.9.0): Pi can hide the paired carrier after this hook. Keep native tool_search declared, with its guidance.
+    const carrier = sectionCarrier(messages);
+    return messages.map((message, messageIndex) => {
+        if (message.role !== "system") return message;
+        const { toolsAdded, sections, ...rest } = message;
+        let projected: SystemMessage["sections"] = sections;
+        if (sections) {
+            projected = Object.fromEntries(Object.entries(sections).flatMap(([key, value]): [string, string | null][] => {
+                if (omitMcpSection && key === MCP_SECTION) return [];
+                if (key !== CODEMODE || value === null) return [[key, value]];
+                return messageIndex === carrier && codemodeSection !== undefined ? [[key, codemodeSection]] : [];
+            }));
+        }
+        return {
+            ...rest,
+            ...(toolsAdded && { toolsAdded: toolsAdded.map((tool, additionIndex) => projectAddition({ tool, messageIndex, additionIndex })) }),
+            ...(projected && { sections: projected }),
+        };
+    });
 }
 
 function isPosition(addition: Addition, effective: Addition | undefined): boolean {
     return addition.messageIndex === effective?.messageIndex && addition.additionIndex === effective.additionIndex;
 }
 
-function projectMessages(
-    messages: ContextWithSystemEvent["messages"], projectAddition: (addition: Addition) => Tool, omitMcpSection = false,
-): ContextWithSystemEvent["messages"] {
-    // 2026-12-05 (Pi 1.8.0): Pi can hide the paired carrier after this hook. Preserve native tool_search and its guidance.
-    return messages.map((message, messageIndex) => {
-        if (message.role !== "system") return message;
-        const { toolsAdded, sections, ...rest } = message;
-        const kept = omitMcpSection && sections && Object.hasOwn(sections, "mcp_servers")
-            ? Object.fromEntries(Object.entries(sections).filter(([key]) => key !== "mcp_servers")) : sections;
-        return {
-            ...rest,
-            ...(toolsAdded && { toolsAdded: toolsAdded.map((tool, additionIndex) => projectAddition({ tool, messageIndex, additionIndex })) }),
-            ...(kept && { sections: kept }),
-        };
-    });
-}
-
 class DiscoveryPresentation {
     private loadout: ToolLoadout | undefined;
     private readonly pair = new Map<string, RecordedTool>();
-    private readonly managedServers: Set<string>;
     private readonly pi: ExtensionAPI;
     private readonly agentDir: string;
-    private readonly builtins: Awaited<ReturnType<typeof captureDiscoveryDefinitions>>;
+    private readonly builtins: Builtins;
 
-    constructor(pi: ExtensionAPI, agentDir: string, builtins: Awaited<ReturnType<typeof captureDiscoveryDefinitions>>) {
+    constructor(pi: ExtensionAPI, agentDir: string, builtins: Builtins) {
         this.pi = pi;
         this.agentDir = agentDir;
         this.builtins = builtins;
-        this.managedServers = new Set(readMcpSummaries(agentDir).map(({ name }) => name));
     }
 
     readonly prepareLoadout: PrepareLoadout = (loadout) => {
@@ -230,20 +278,19 @@ class DiscoveryPresentation {
         const isolated = codemodeActive && this.pi.getSettings().codemode?.mode === "only";
 
         const { builtins } = this;
-        const codemodeReference = { ...builtins.codemode, description: baseCodemode(builtins.codemode.description) };
-        const isBuiltinCodemode = (tool: Tool) => matchesDeclaration(tool, codemodeReference, baseCodemode(tool.description));
+        const isBuiltinCodemode = (tool: Tool) => matchesDeclaration(tool, builtins.codemode);
         const current = replayDeclarations(event.messages);
         const codemode = current.get(CODEMODE);
         const effectiveCodemode = codemode && isBuiltinCodemode(codemode.tool) ? codemode : undefined;
         if (codemodeActive) {
             const names = [ownsFind ? FIND_TOOLS : "", ownsLoad ? LOAD_TOOLS : ""].filter(Boolean);
-            const collisions = findScriptCollisions(builtins.renderDirect, loadout, names);
-            if (collisions) return this.projectCollisions(event, loadout, collisions, isBuiltinCodemode, effectiveCodemode);
+            const collisions = findScriptCollisions(builtins, loadout, names);
+            if (collisions) return this.projectCollisions(event, registry, active, collisions, isBuiltinCodemode, effectiveCodemode);
         }
         if (!ownsFind || !ownsLoad) return;
         const directFind = current.get(FIND_TOOLS);
         if (isolated) {
-            if (!effectiveCodemode) return;
+            if (!effectiveCodemode || sectionCarrier(event.messages) === undefined) return;
         } else {
             const descriptions = builtins.renderDirect({
                 ...loadout,
@@ -253,65 +300,61 @@ class DiscoveryPresentation {
             if (!matchesDirect(directFind, find, descriptions?.[FIND_TOOLS]) || !matchesDirect(current.get(LOAD_TOOLS), load, descriptions?.[LOAD_TOOLS])) return;
         }
 
-        const summaries = readMcpSummaries(this.agentDir);
-        for (const { name } of summaries) this.managedServers.add(name);
-        const summary = formatMcpSummaries(summaries);
+        const summary = formatMcpSummaries(readMcpSummaries(this.agentDir));
         const suffix = summary ? `\n\n${LOAD_GUIDANCE}\n\n${summary}` : `\n\n${LOAD_GUIDANCE}`;
-        const paired = isolated ? renderPairedCatalog(builtins.renderIsolated, loadout, suffix) : "";
-        if (isolated && !paired) return;
-        const ordinary = effectiveCodemode ? this.renderOrdinaryCatalog(loadout, registry) : "";
-        const catalog = [paired, ordinary].filter(Boolean).join("\n\n");
+        const section = isolated ? this.renderPairedSection(registry, active, suffix) : undefined;
+        if (isolated && !section) return;
 
+        const withoutApi = builtins.codemode.description.split("\n").filter((line) => line !== builtins.apiLine).join("\n");
+        // Without the paired section, scripts call only the offered tools and the names find_tools returns.
+        const description = isolated ? withoutApi : withoutApi.replace(SECTION_REFERENCE, "");
         const messages = projectMessages(event.messages, (addition) => {
             const { tool } = addition;
             if (!isolated && isPosition(addition, directFind)) {
                 return { ...tool, description: `${find.description}${suffix}${tool.description.slice(find.description.length)}` };
             }
-            if (tool.name !== CODEMODE || !isBuiltinCodemode(tool)) return tool;
-            const base = baseCodemode(tool.description).replace(`\n${builtins.bullet}`, "");
-            return { ...tool, description: isPosition(addition, effectiveCodemode) ? withCatalog(base, catalog) : base };
-        }, true);
+            if (matchesDeclaration(tool, builtins.toolSearch)) return { ...tool, description: builtins.toolSearchDescription };
+            return tool.name === CODEMODE && isBuiltinCodemode(tool) ? { ...tool, description } : tool;
+        }, section, true);
         return { messages };
     }
 
+    /**
+     * The `codemode` section without indirect tools, which find_tools and load_tools reach instead. Only the active
+     * `direct` tools remain, each with its declaration. MCP tools lose their namespaces, so the MCP list after find_tools
+     * is the only mention of MCP servers, and the namespace heading no longer points to `api()`.
+     */
+    private renderPairedSection(registry: Map<string, ToolInfo>, active: ReadonlySet<string>, suffix: string): string | undefined {
+        const tools = [...registry.values()].filter(({ exposure }) => !isIndirect(exposure)).map((tool): SectionTool => {
+            if (tool.name === FIND_TOOLS) return { ...tool, description: tool.description + suffix };
+            if (tool.sourceInfo.path !== "builtin:mcp") return tool;
+            const { namespace: _namespace, ...rest } = tool;
+            return rest;
+        });
+        const section = this.builtins.renderIsolated(tools, active);
+        if (!section || !hasPairDeclarations(section, tools)) return;
+        return section.split("\n").map((line) => line === this.builtins.namespaceHeading ? NAMESPACE_HEADING : line).join("\n");
+    }
+
     private projectCollisions(
-        event: ContextWithSystemEvent, loadout: ToolLoadout, { keys, ambiguous, descriptions }: NonNullable<ReturnType<typeof findScriptCollisions>>,
+        event: ContextWithSystemEvent, registry: Map<string, ToolInfo>, active: ReadonlySet<string>, { keys, ambiguous, descriptions }: Collisions,
         isBuiltinCodemode: (tool: Tool) => boolean, effectiveCodemode: Addition | undefined,
     ): ContextEventResult {
-        // 2026-12-05 (Pi 1.8.0): the first callable tool wins a shared script key. Omit ambiguous listings, not executable tools.
+        // 2026-12-09 (Pi 1.9.0): the first callable tool wins a shared script key. Omit ambiguous listings, not executable tools.
         const warning = `Ambiguous codemode keys: ${[...keys].map((key) => `\`${key}\``).join(", ")}. Do not call these keys from scripts.`;
-        const callable = loadout.callable.filter(({ name }) => !ambiguous.has(name));
-        const catalog = effectiveCodemode ? extractCatalog(this.builtins.render({ ...loadout, callable })?.descriptions?.[CODEMODE]) : "";
+        const section = this.builtins.renderNative([...registry.values()].filter(({ name }) => !ambiguous.has(name)), active);
         const messages = projectMessages(event.messages, (addition) => {
             const { tool } = addition;
             if (isBuiltinCodemode(tool)) {
-                const base = baseCodemode(tool.description);
-                return { ...tool, description: isPosition(addition, effectiveCodemode) ? withCatalog(`${base}\n\n${warning}`, catalog) : base };
+                return isPosition(addition, effectiveCodemode) ? { ...tool, description: `${tool.description}\n\n${warning}` } : tool;
             }
             const original = ambiguous.get(tool.name);
             if (original && tool.description === descriptions?.[tool.name] && matchesDeclaration(tool, original, original.description)) {
                 return { ...tool, description: original.description };
             }
             return tool;
-        });
+        }, section, false);
         return { messages };
-    }
-
-    private renderOrdinaryCatalog(loadout: ToolLoadout, registry: Map<string, ToolInfo>): string {
-        const renderingLoadout: ToolLoadout = {
-            ...loadout,
-            callable: loadout.callable.filter(({ name }) => !isPairName(name) && !isIndirect(loadout.getExposure(name))),
-            getNamespace: (name) => {
-                const namespace = loadout.getNamespace(name);
-                if (!namespace || registry.get(name)?.sourceInfo.path !== "builtin:mcp") return namespace;
-                // Pi's MCP registration records the exact configured server name as an alias.
-                const managed = namespace.aliases?.some((alias) => this.managedServers.has(alias));
-                if (!managed) return namespace;
-                const { description: _description, ...rest } = namespace;
-                return rest;
-            },
-        };
-        return extractCatalog(this.builtins.render(renderingLoadout)?.descriptions?.[CODEMODE]);
     }
 }
 

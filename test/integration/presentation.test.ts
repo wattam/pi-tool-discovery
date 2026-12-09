@@ -5,10 +5,14 @@ import { getSystemMessageText, type SystemMessage, type Tool, type TranscriptCon
 import { Type } from "typebox";
 import { FIND_DESCRIPTION, LOAD_DESCRIPTION, LOAD_PARAMETERS } from "../../tools.ts";
 import {
-    assertPayload, assertScriptValue, candidate, declarations, description, LOAD_GUIDE, PAIR, SEARCH_GUIDE, script, startPi, workspace, writeJson,
+    API_LOOKUP, assertPayload, assertScriptValue, candidate, codemodeSection, declarations, description, LOAD_GUIDE, PAIR, SEARCH_GUIDE, script, startPi, workspace, writeJson,
 } from "../fixtures/pi-host.ts";
 
-const helpers = /\bALL_TOOLS\b.*\bsearchTools\b.*\bdescribeTool\b.*\bdescribeNamespace\b/;
+const helpers = API_LOOKUP;
+const SECTION_REFERENCE = "the tools and namespaces in the `codemode` section";
+/** Pi 1.9.0's tool_search description without its MCP paragraph. */
+const SEARCH_WITHOUT_MCP = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.";
+const section = (context: TranscriptContext) => codemodeSection(context) ?? "";
 const providerSystem = (context: TranscriptContext) => context.messages.filter((message): message is SystemMessage => message.role === "system");
 const warning = (text: string) => {
     assert.match(text, /query goes to OpenRouter/i);
@@ -24,8 +28,8 @@ function assertAmbiguousKey(context: TranscriptContext, key: (typeof PAIR)[numbe
     assertSearchFallback(context);
     const code = description(context, "codemode");
     assert.ok(code.includes(`Ambiguous codemode keys: \`${key}\`. Do not call these keys from scripts.`));
-    assert.ok(!code.includes(`${key}(args`));
-    assert.ok(!code.includes(LOAD_GUIDE));
+    assert.ok(!section(context).includes(`${key}(args`));
+    assert.ok(!code.includes(LOAD_GUIDE) && !section(context).includes(LOAD_GUIDE));
     assert.match(code, helpers);
 }
 
@@ -52,9 +56,12 @@ for (const mode of ["on", "only"] as const) {
         const initial = declarations(pi.requests[0]);
         const code = description(pi.requests[0], "codemode");
         assert.doesNotMatch(code, helpers);
-        assert.match(code, /QuickJS sandbox/);
+        assert.doesNotMatch(section(pi.requests[0]), helpers);
+        assert.match(code, /Run JavaScript in a sandbox/);
         assert.match(code, /store\(key, value\)/);
         assert.match(code, /classifiers and image generation/);
+        assert.equal(code.includes(SECTION_REFERENCE), mode === "only");
+        assert.equal(description(pi.requests[0], "tool_search"), SEARCH_WITHOUT_MCP);
         assert.doesNotMatch(JSON.stringify(initial), /indirect_(cod|def)|schema_canary/);
         assertSearchFallback(pi.requests[0]);
         assert.deepEqual(PAIR.map((name) => initial.some((tool) => tool.name === name)), [mode === "on", mode === "on"]);
@@ -68,10 +75,13 @@ for (const mode of ["on", "only"] as const) {
             const empty = { loaded: [], alreadyLoaded: [], unavailable: [] };
             assertPayload(await pi.ask("load_tools", { names: [] }), empty);
             assertScriptValue(await pi.ask("codemode", script("await tools.load_tools({names:[]})")), empty);
+            assert.equal(codemodeSection(pi.requests[0]), undefined);
         } else {
-            warning(code);
-            assert.ok(code.includes(LOAD_GUIDE));
-            assertPairSignatures(code);
+            const listed = section(pi.requests[0]);
+            warning(listed);
+            assert.ok(listed.includes(LOAD_GUIDE));
+            assert.doesNotMatch(listed, /indirect_(cod|def)/);
+            assertPairSignatures(listed);
         }
         assertScriptValue(await pi.ask("codemode", script("await tools.find_tools({query:'Read record'})")), found);
         assert.deepEqual([one.invocations, two.invocations], [[], []]);
@@ -88,7 +98,7 @@ for (const mode of ["on", "only"] as const) {
         const next = declarations(pi.requests.at(-1)!);
         for (const { name, definition, invocations } of [one, two]) {
             assert.deepEqual(next.find((tool) => tool.name === name)?.parameters, JSON.parse(JSON.stringify(definition.parameters)));
-            assert.ok(!description(pi.requests.at(-1)!, "codemode").includes(name));
+            assert.ok(!section(pi.requests.at(-1)!).includes(name));
             assert.deepEqual(invocations, [{}]);
         }
         assert.ok(pi.api.getAllTools().some((tool) => tool.name === "tool_search"));
@@ -102,7 +112,9 @@ for (const mode of ["on", "only"] as const) {
             const collision = candidate(key.replace("_", "-"), "direct");
             const record = candidate("fixture_record", "deferred", "Read a fixture record.");
             const ordinary = candidate("ordinary_direct", "direct");
-            const pi = await startPi(t, { mode, customTools: [record.definition, ordinary.definition], beforeDiscovery(api) {
+            // Pi notes the script call only for tools that resolve to a value.
+            const valued = { ...ordinary.definition, outputSchema: Type.Object({ ok: Type.Boolean() }) };
+            const pi = await startPi(t, { mode, customTools: [record.definition, valued], beforeDiscovery(api) {
                 api.registerTool(collision.definition);
             } });
             const callable = pi.session.getCallableToolNames();
@@ -118,7 +130,7 @@ for (const mode of ["on", "only"] as const) {
                 else assertPayload(await pi.ask(key, { names: [record.name] }), { loaded: [record.name], alreadyLoaded: [], unavailable: [] });
             } else {
                 assert.ok(!declarations(request).some(({ name }) => PAIR.some((entry) => entry === name)));
-                assert.match(description(request, "codemode"), /ordinary_direct\(args/);
+                assert.match(section(request), /ordinary_direct\(args/);
             }
             assert.deepEqual(collision.invocations, []);
             assertScriptValue(await pi.ask("codemode", script(`await tools[${JSON.stringify(collision.name)}]({})`)), `ran ${collision.name}`);
@@ -149,7 +161,7 @@ for (const mode of ["on", "only"] as const) {
         assertScriptValue(await pi.ask("codemode", load), empty);
         const restored = pi.requests.at(-1)!;
         assert.ok(!description(restored, "codemode").includes("Ambiguous codemode keys"));
-        assert.match(description(restored, mode === "only" ? "codemode" : "load_tools"), /load_tools\(args/);
+        assert.match(mode === "only" ? section(restored) : description(restored, "load_tools"), /load_tools\(args/);
         assert.deepEqual(collision.invocations, []);
     });
 }
@@ -179,14 +191,16 @@ test("matches Pi's script note after reordering the load_tools output fields", a
     assertSearchFallback(request);
 });
 
-test("lists both isolated signatures and executes them with zero ordinary inline budget", async (t) => {
+test("lists the isolated signatures of the pair and other hidden direct tools with zero inline budget", async (t) => {
     const ordinary = candidate("ordinary_direct", "direct");
-    const pi = await startPi(t, { mode: "only", inlineBudget: 0, customTools: [ordinary.definition] });
+    const indirect = candidate("indirect_cod", "codemode");
+    const pi = await startPi(t, { mode: "only", inlineBudget: 0, customTools: [ordinary.definition, indirect.definition] });
     const result = await pi.ask("codemode", script("[await tools.find_tools({query:'q'}), await tools.load_tools({names:[]})]"));
-    assertScriptValue(result, [{}, { loaded: [], alreadyLoaded: [], unavailable: [] }]);
-    const code = description(pi.requests[0], "codemode");
-    assertPairSignatures(code);
-    assert.ok(!code.includes(ordinary.name));
+    assertScriptValue(result, [{ indirect_cod: indirect.definition.description }, { loaded: [], alreadyLoaded: [], unavailable: [] }]);
+    const listed = section(pi.requests[0]);
+    assertPairSignatures(listed);
+    assert.match(listed, /ordinary_direct\(args/);
+    assert.ok(!listed.includes(indirect.name));
     assert.ok(!declarations(pi.requests[0]).some(({ name }) => PAIR.some((entry) => entry === name)));
 });
 
@@ -216,7 +230,7 @@ for (const mode of ["on", "only"] as const) {
             assert.ok(declarations(request).some((tool) => tool.name === "tool_search"));
             assert.match(description(request, "codemode"), helpers);
             assert.ok(providerSystem(request).map(getSystemMessageText).join("\n").includes(SEARCH_GUIDE));
-            const prose = description(request, mode === "only" ? "codemode" : name);
+            const prose = mode === "only" ? section(request) : description(request, name);
             assert.ok(prose.includes(find ? "natural-language query" : "alreadyLoaded"));
             for (const unwanted of [LOAD_GUIDE, "optional summary canary", excluded]) assert.ok(!prose.includes(unwanted), unwanted);
         });
@@ -236,6 +250,8 @@ test("reverts to native context after deactivation without persisting request ed
     await pi.ask();
     const next = pi.requests.at(-1)!;
     assert.match(description(next, "codemode"), helpers);
+    assert.ok(description(next, "codemode").includes(SECTION_REFERENCE));
+    assert.match(description(next, "tool_search"), /\bMCP\b/);
     assert.ok(declarations(next).some(({ name }) => name === "tool_search"));
     assert.ok(providerSystem(next).some((message) => getSystemMessageText(message).includes(SEARCH_GUIDE)));
     assert.deepEqual(pi.manager.getEntries().slice(0, priorEntries.length), priorEntries);
@@ -362,17 +378,19 @@ for (const customLast of [true, false]) {
                 const find = builtin("find_tools");
                 const load = builtin("load_tools");
                 const customSearch = { ...search, parameters: { type: "object", properties: { custom_query: { type: "string" } } } } as Tool;
-                const customCode = { ...code, description: `${code.description.split("\n\nNested tools:")[0]}\n\nNested tools:\nCustom catalog`, constrainedSampling: undefined };
+                const customCode = { ...code, description: `${code.description}\nCustom catalog`, constrainedSampling: undefined };
                 const patch = (timestamp: number, fields: Partial<SystemMessage> = {}): SystemMessage => ({ role: "system", content: "", timestamp, ...fields });
                 const reverseKeys = (tool: Tool) => Object.fromEntries(Object.entries(tool.parameters).reverse()) as Tool["parameters"];
-                const built = patch(104, { toolsAdded: [
-                    { ...search, parameters: reverseKeys(search) },
-                    { ...code, parameters: reverseKeys(code), description: `${code.description}\n\nNested tools:\nCURRENT STALE CATALOG` },
-                ] });
+                const built = patch(104, {
+                    toolsAdded: [{ ...search, parameters: reverseKeys(search) }, { ...code, parameters: reverseKeys(code) }],
+                    sections: { codemode: "CURRENT STALE SECTION" },
+                });
                 const replacement = patch(105, { toolsAdded: [customSearch, customCode] });
                 supplied = [
-                    { ...head, toolsAdded: [search, { ...code, description: `${code.description}\n\nNested tools:\nHISTORICAL STALE CATALOG` }, find, load],
-                        sections: { ...head.sections, mcp_servers: "NATIVE MCP SECTION", fixture: "Unrelated section", tools: `<tools>\n${SEARCH_GUIDE}\n</tools>` } },
+                    { ...head, toolsAdded: [search, code, find, load], sections: {
+                        ...head.sections, mcp_servers: "NATIVE MCP SECTION", codemode: "HISTORICAL STALE SECTION", fixture: "Unrelated section",
+                        tools: `<tools>\n${SEARCH_GUIDE}\n</tools>`,
+                    } },
                     patch(101, { toolsRemoved: [{ name: "tool_search" }], content: `Custom prose stays: ${SEARCH_GUIDE}`, sections: { mcp_servers: null } }),
                     patch(102, { sections: { tools: updatedTools } }),
                     patch(103, { toolsRemoved: [{ name: "find_tools" }, { name: "load_tools" }], toolsAdded: [find, load] }),
@@ -389,22 +407,59 @@ for (const customLast of [true, false]) {
         assert.equal(messages[0].content, original[0].content);
         assert.equal(messages[0].sections?.fixture, "Unrelated section");
         assert.ok(messages.every((message) => !Object.hasOwn(message.sections ?? {}, "mcp_servers")));
-        for (const stale of ["HISTORICAL STALE CATALOG", "CURRENT STALE CATALOG"]) assert.ok(!serialized.includes(stale));
-        const searchDeltas = (system: SystemMessage[]) => system.map(({ toolsAdded, toolsRemoved, sections }) => ({
-            added: toolsAdded?.filter(({ name }) => name === "tool_search") ?? [],
+        for (const stale of ["HISTORICAL STALE SECTION", "CURRENT STALE SECTION"]) assert.ok(!serialized.includes(stale));
+        assert.equal(codemodeSection(pi.requests[0]), undefined);
+        const builtin = messages.flatMap(({ toolsAdded }) => toolsAdded ?? []).filter(({ name, constrainedSampling }) => name === "codemode" && constrainedSampling);
+        assert.equal(builtin.length, 2);
+        for (const tool of builtin) assert.doesNotMatch(tool.description, helpers);
+        // Built-in tool_search declarations lose their MCP paragraph. The custom one keeps its description.
+        const isCustom = (tool: Tool) => JSON.stringify(tool.parameters).includes("custom_query");
+        const projectedSearch = (tool: Tool) => isCustom(tool) ? tool : { ...tool, description: SEARCH_WITHOUT_MCP };
+        const searchDeltas = (system: SystemMessage[], project = (tool: Tool) => tool) => system.map(({ toolsAdded, toolsRemoved, sections }) => ({
+            added: toolsAdded?.filter(({ name }) => name === "tool_search").map(project) ?? [],
             removed: toolsRemoved,
             toolsSection: sections?.tools,
         }));
-        assert.deepEqual(searchDeltas(messages), searchDeltas(original));
+        assert.deepEqual(searchDeltas(messages), searchDeltas(original, projectedSearch));
         assert.equal(messages.find(({ timestamp }) => timestamp === 101)?.content, `Custom prose stays: ${SEARCH_GUIDE}`);
         const custom = messages.find(({ timestamp }) => timestamp === 105)!;
         const customCode = custom.toolsAdded?.find(({ name }) => name === "codemode");
         assert.match(customCode?.description ?? "", helpers);
         assert.match(customCode?.description ?? "", /Custom catalog/);
         const search = declarations(pi.requests[0]).find(({ name }) => name === "tool_search");
-        assert.deepEqual(search, original.at(-1)?.toolsAdded?.find(({ name }) => name === "tool_search"));
+        const lastSearch = original.at(-1)?.toolsAdded?.find(({ name }) => name === "tool_search");
+        assert.ok(lastSearch);
+        assert.deepEqual(search, projectedSearch(lastSearch));
         assert.equal(serialized.split(LOAD_GUIDE).length - 1, 1);
         assert.ok(pi.requests[0].messages.some((message) => message.role === "user"));
         assert.ok(!JSON.stringify(pi.manager.getEntries()).includes(LOAD_GUIDE));
     });
 }
+
+test("moves the paired section to the codemode section carrier in only mode and drops the other deltas", async (t) => {
+    let original: SystemMessage[] = [];
+    const pi = await startPi(t, { mode: "only", beforeDiscovery(api) {
+        api.on("context_with_system", (event) => {
+            const head = event.messages.find((message): message is SystemMessage => message.role === "system");
+            assert.ok(head);
+            const patch = (timestamp: number, codemode: string | null): SystemMessage => ({ role: "system", content: "", timestamp, sections: { codemode } });
+            const supplied = [
+                { ...head, sections: { ...head.sections, codemode: "HISTORICAL STALE SECTION" } },
+                patch(101, "UPDATED STALE SECTION"),
+                patch(102, null),
+                patch(103, "CARRIER STALE SECTION"),
+                patch(104, "LATER STALE SECTION"),
+            ];
+            original = structuredClone(supplied);
+            return { messages: [...supplied, ...event.messages.filter((message) => message.role !== "system")] };
+        });
+    } });
+    await pi.ask();
+    const messages = providerSystem(pi.requests[0]);
+    const deltas = messages.map(({ timestamp, sections }) => [timestamp, sections && Object.hasOwn(sections, "codemode") ? sections.codemode : "absent"]);
+    const listed = section(pi.requests[0]);
+    assert.deepEqual(deltas, [[original[0].timestamp, "absent"], [101, "absent"], [102, null], [103, listed], [104, "absent"]]);
+    assert.ok(!JSON.stringify(messages).includes("STALE SECTION"));
+    assert.ok(listed.includes(LOAD_GUIDE));
+    assertPairSignatures(listed);
+});

@@ -4,7 +4,9 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ToolCallEvent } from "@earendil-works/pi-coding-agent";
 import { fakeMcp } from "../fixtures/mcp.ts";
-import { assertPayload, assertScriptValue, candidate, catalog, description, eventually, LOAD_GUIDE, script, startPi, workspace, writeJson } from "../fixtures/pi-host.ts";
+import {
+    API_LOOKUP, assertPayload, assertScriptValue, candidate, catalog, codemodeSection, description, eventually, LOAD_GUIDE, script, startPi, workspace, writeJson,
+} from "../fixtures/pi-host.ts";
 
 const METADATA_ONLY = ["MCP_CONNECTION_INSTRUCTIONS_CANARY", "MCP_ENV_CANARY", "command-canary", "MCP_URL_CANARY", "MCP_HEADER_CANARY", "MCP_TOKEN_CANARY", "override_canary"];
 
@@ -42,7 +44,7 @@ for (const mode of ["on", "only"] as const) {
         });
         const payload = { mcp__mixed_docs__read: "Read fixture read." };
         const request = () => pi.requests.at(-1)!;
-        const pairedDescription = () => description(request(), mode === "on" ? "find_tools" : "codemode");
+        const pairedDescription = () => mode === "on" ? description(request(), "find_tools") : codemodeSection(request()) ?? "";
         const system = () => JSON.stringify(request().messages.filter((message) => message.role === "system"));
         const assertDiscovery = async () => {
             if (mode === "only") assertScriptValue(await pi.ask("codemode", script("await tools.find_tools({query:'read mixed-docs'})")), payload);
@@ -58,6 +60,7 @@ for (const mode of ["on", "only"] as const) {
             assert.equal(system().split(prose).length - 1, 1);
             assert.doesNotMatch(system(), /mcp_servers/);
             assert.doesNotMatch(pairedDescription(), /- (project_only|external) \(default:/);
+            assert.doesNotMatch(description(request(), "tool_search"), /\bMCP\b/);
             for (const canary of METADATA_ONLY) assert.ok(!system().includes(canary), canary);
         };
         await pi.ask();
@@ -66,14 +69,20 @@ for (const mode of ["on", "only"] as const) {
         assert.ok(pi.api.getAllTools().some(({ name, exposure }) => name === "mcp__mixed_docs__read" && exposure === "deferred"));
         assertScriptValue(await pi.ask("codemode", script(`(await describeNamespace("mixed-docs")).description`)), old);
         if (mode === "only") {
-            assert.match(pairedDescription(), /## mcp__mixed_docs/);
-            assert.ok(pairedDescription().includes("UNRELATED NAMESPACE PROSE"));
-            assert.ok(pairedDescription().includes(localProse));
+            assert.doesNotMatch(pairedDescription(), /^- mcp__/m);
+            for (const prose of ["UNRELATED NAMESPACE PROSE", "PROJECT NAMESPACE PROSE"]) assert.ok(!pairedDescription().includes(prose), prose);
+            for (const name of ["mixed_docs__direct_info", "external__external_info", "project_only__project_info"]) {
+                assert.match(pairedDescription(), new RegExp(`^### \`mcp__${name}\`$`, "m"));
+            }
+            assert.match(pairedDescription(), /^Namespaces of tools scripts can call; a namespace is not a tool:$/m);
+            assert.ok(pairedDescription().includes(`\n- local_docs: ${localProse}\n`));
+            assert.doesNotMatch(pairedDescription(), API_LOOKUP);
         }
         const active = pi.api.getActiveTools();
         pi.api.setActiveTools(active.filter((name) => name !== "find_tools"));
         await pi.ask();
         assert.ok(system().includes("mcp_servers"), "Pi presents its native section without the pair");
+        assert.match(description(request(), "tool_search"), /For MCP tool discovery, always use `tool_search`/);
         pi.api.setActiveTools(active);
 
         // Change only the summary file. Pi continues using the running stdio connection.
@@ -92,7 +101,7 @@ for (const mode of ["on", "only"] as const) {
         await assertDiscovery();
         assert.ok(!system().includes(old) && !system().includes(fresh));
         assert.ok(!pairedDescription().includes("MCP servers:"));
-        if (mode === "only") assert.ok(pairedDescription().includes("UNRELATED NAMESPACE PROSE"));
+        if (mode === "only") assert.ok(!pairedDescription().includes("UNRELATED NAMESPACE PROSE"));
         assert.equal(pi.classifierCalls.length, 2);
         assert.deepEqual(server.methods().filter((method) => method === "initialize" || method === "tools/call"), ["initialize"]);
     });

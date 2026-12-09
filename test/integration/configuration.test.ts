@@ -5,7 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
-import { AGENT_MODEL, assertPayload, candidate, description, LOAD_GUIDE, PAIR, PROJECT_MODEL, SEARCH_GUIDE, startPi, UPDATED_PROJECT_MODEL, workspace, writeJson } from "../fixtures/pi-host.ts";
+import {
+    AGENT_MODEL, API_LOOKUP, assertPayload, candidate, codemodeSection, LOAD_GUIDE, PAIR, PROJECT_MODEL, SEARCH_GUIDE, startPi, UPDATED_PROJECT_MODEL, workspace, writeJson,
+} from "../fixtures/pi-host.ts";
 
 const SETTING = 'pi-tool-discovery disabled: set "decisionModel" in settings.json to an OpenRouter classifier model ID.';
 const MODEL = 'pi-tool-discovery disabled: "decisionModel" does not identify an OpenRouter classifier.';
@@ -25,7 +27,7 @@ async function assertNativeDiscovery(pi: Awaited<ReturnType<typeof startPi>>) {
     const { messages } = pi.requests.at(-1)!;
     const tools = getCurrentTools(messages);
     assert.ok(tools.some((tool) => tool.name === "tool_search"));
-    assert.match(tools.find((tool) => tool.name === "codemode")?.description ?? "", /ALL_TOOLS.*searchTools.*describeTool.*describeNamespace/);
+    assert.match(tools.find((tool) => tool.name === "codemode")?.description ?? "", API_LOOKUP);
     assert.ok(messages.some((entry) => entry.role === "system" && getSystemMessageText(entry).includes(SEARCH_GUIDE)));
 }
 
@@ -41,22 +43,24 @@ test("checks captured discovery definitions before registration and projection",
             if (failure === "missing definition") return () => {};
             const factory = real(...args);
             if (!failure) return factory;
+            const isolated = args[0]?.mode === "only";
             return (api) => factory({
                 getSettings: () => api.getSettings(),
+                getActiveTools: () => api.getActiveTools(),
+                getAllTools: () => failure === "incomplete isolated catalog" && isolated
+                    ? api.getAllTools().filter(({ name }) => name !== "load_tools") : api.getAllTools(),
                 registerTool(tool) {
-                    if (failure === "missing renderer") api.registerTool({ ...tool, prepareLoadout: undefined });
-                    else if (failure === "incompatible description") api.registerTool({ ...tool, description: "Unexpected codemode format." });
-                    else if (failure === "missing script notes" && args[0]?.mode === "on") api.registerTool({ ...tool, prepareLoadout: () => ({ descriptions: {} }) });
-                    else if (args[0]?.inlineBudget !== Number.MAX_SAFE_INTEGER) api.registerTool(tool);
-                    else api.registerTool({ ...tool, prepareLoadout(loadout) {
-                        if (failure === "empty isolated catalog" || globalThis[Symbol.for(${JSON.stringify(flag)})] === "catalog removed") {
-                            return { descriptions: { codemode: tool.description } };
-                        }
-                        if (failure === "incomplete isolated catalog") {
-                            loadout = { ...loadout, callable: loadout.callable.filter(({ name }) => name !== "load_tools") };
-                        }
-                        return tool.prepareLoadout(loadout);
-                    } });
+                    if (failure === "incompatible description") api.registerTool({ ...tool, description: "Unexpected codemode format." });
+                    else if (failure === "missing script notes" && args[0]?.mode === "on") api.registerTool({ ...tool, prepareLoadout: undefined });
+                    else api.registerTool(tool);
+                },
+                on(event, handler) {
+                    if (failure === "missing section renderer") return;
+                    api.on(event, (...rest) => {
+                        const current = globalThis[Symbol.for(${JSON.stringify(flag)})];
+                        if (isolated && (current === "empty isolated catalog" || current === "catalog removed")) return;
+                        return handler(...rest);
+                    });
                 },
             });
         };`;
@@ -70,7 +74,9 @@ test("checks captured discovery definitions before registration and projection",
     const values = globalThis as Record<symbol, unknown>;
     try {
         const paths = workspace(t);
-        for (const failure of ["missing definition", "missing renderer", "incompatible description", "missing script notes", "empty isolated catalog", "incomplete isolated catalog"]) {
+        for (const failure of [
+            "missing definition", "missing section renderer", "incompatible description", "missing script notes", "empty isolated catalog", "incomplete isolated catalog",
+        ]) {
             await t.test(failure, async (subtest) => {
                 values[Symbol.for(flag)] = failure;
                 const pi = await startPi(subtest, { paths, mode: "only" });
@@ -88,7 +94,7 @@ test("checks captured discovery definitions before registration and projection",
                 await pi.ask();
                 const live = pi.api.getActiveTools();
                 assert.ok(PAIR.every((name) => live.includes(name)));
-                assert.ok(description(pi.requests[0], "codemode").includes(LOAD_GUIDE));
+                assert.ok(codemodeSection(pi.requests[0])?.includes(LOAD_GUIDE));
                 assert.ok(getCurrentTools(pi.requests[0].messages).some(({ name }) => name === "tool_search"));
                 values[Symbol.for(flag)] = "catalog removed";
                 await assertNativeDiscovery(pi);

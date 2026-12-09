@@ -22,6 +22,8 @@ export const UPDATED_PROJECT_MODEL = "test/updated-project-classifier";
 export const PAIR = ["find_tools", "load_tools"] as const;
 export const SEARCH_GUIDE = "- tool_search: Search for tools that are not loaded yet and load the matches";
 export const LOAD_GUIDE = "To get schemas for the tools you intend to use, pass only their exact names to load_tools.";
+/** Pi's native codemode lookup, which the paired projection removes from the codemode description and section. */
+export const API_LOOKUP = /\bapi\s*\(/;
 export const SECRET = "private-provider-error-canary";
 
 export function writeJson(path: string, value: unknown) {
@@ -213,6 +215,16 @@ export async function startPi(t: TestContext, options: {
 
 export function declarations(context: TranscriptContext): Tool[] {
     return getCurrentTools(context.messages);
+}
+
+/** The `codemode` prompt section in effect after replaying every system message, or undefined. */
+export function codemodeSection(context: TranscriptContext): string | undefined {
+    let section: string | undefined;
+    for (const message of context.messages) {
+        if (message.role !== "system" || !message.sections || !Object.hasOwn(message.sections, "codemode")) continue;
+        section = message.sections.codemode ?? undefined;
+    }
+    return section;
 }
 
 export function description(context: TranscriptContext, name: string): string {
