@@ -7,7 +7,7 @@ Find relevant unloaded tools without sending their schemas to the model. Load on
 
 ## Requirements
 
-- Pi 1.9.0. Recheck compatibility before using a newer release.
+- Pi 1.9.1. Recheck compatibility before using a newer release.
 - An OpenRouter account and a classifier model available in Pi.
 
 ## Install
@@ -42,7 +42,7 @@ The sandbox and its discovery helpers keep Pi's alias behavior. Do not use an am
 
 ## Development
 
-Use Node.js 26 and Pi 1.9.0. Run from the repository root:
+Use Node.js 26 and Pi 1.9.1. Run from the repository root:
 
 ```sh
 npm ci
