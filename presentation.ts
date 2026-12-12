@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { SystemMessage, Tool } from "@earendil-works/pi-ai";
 import {
     createCodemodeExtension, createToolSearchExtension,
-    type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionFactory, type ToolDefinition, type ToolInfo, type ToolLoadout,
+    type ContextEventResult, type ContextWithSystemEvent, type ExtensionAPI, type ExtensionFactory, type PendingNamespace, type ToolDefinition, type ToolInfo,
+    type ToolLoadout,
 } from "@earendil-works/pi-coding-agent";
 import { FIND_TOOLS, isIndirect, isRecord, LOAD_TOOLS } from "./catalog.ts";
 import { formatMcpSummaries, readMcpSummaries } from "./mcp-summary.ts";
@@ -12,7 +13,7 @@ type PairDefinition = Pick<ToolDefinition, "name" | "parameters" | "description"
 type RecordedTool = PairDefinition & { sourcePath: string };
 type RenderProbeTool = Pick<ToolDefinition, "name" | "label" | "parameters" | "description" | "outputSchema">;
 type SectionTool = Pick<ToolInfo, "name" | "description" | "parameters" | "outputSchema" | "promptGuidelines" | "exposure" | "namespace">;
-type RenderSection = (tools: readonly SectionTool[], active: ReadonlySet<string>) => string | undefined;
+type RenderSection = (tools: readonly SectionTool[], active: ReadonlySet<string>, pending?: readonly PendingNamespace[]) => string | undefined;
 type CapturedCodemode = { definition: ToolDefinition; renderSection: RenderSection };
 
 const CODEMODE = "codemode";
@@ -40,7 +41,7 @@ async function captureCodemode(pi: ExtensionAPI, factory: ExtensionFactory): Pro
     // and run it against a chosen tool view to let Pi render the section.
     const definitions: ToolDefinition[] = [];
     const handlers: unknown[] = [];
-    let view: { tools: readonly SectionTool[]; active: readonly string[] } | undefined;
+    let view: { tools: readonly SectionTool[]; active: readonly string[]; pending: readonly PendingNamespace[] } | undefined;
     const captureApi = new Proxy({} as ExtensionAPI, {
         get(_target, key) {
             if (key === "registerTool") return (definition: ToolDefinition) => { definitions.push(definition); };
@@ -48,6 +49,8 @@ async function captureCodemode(pi: ExtensionAPI, factory: ExtensionFactory): Pro
             if (key === "on") return (event: string, handler: unknown) => { if (event === "before_agent_start") handlers.push(handler); };
             if (key === "getAllTools") return () => view?.tools ?? incompatible();
             if (key === "getActiveTools") return () => view?.active ?? incompatible();
+            // 2026-12-11 (Pi 1.10.0): the section lists pending namespaces as connecting.
+            if (key === "getPendingNamespaces") return () => view?.pending ?? incompatible();
             return incompatible();
         },
         set: incompatible,
@@ -57,9 +60,9 @@ async function captureCodemode(pi: ExtensionAPI, factory: ExtensionFactory): Pro
     const [handler] = handlers;
     if (definition?.exposure !== "model-only" || !isRecord(definition.parameters) || definition.parameters.type !== "object" ||
         typeof definition.description !== "string" || !definition.description || handlers.length !== 1 || typeof handler !== "function") incompatible();
-    const renderSection: RenderSection = (tools, active) => {
+    const renderSection: RenderSection = (tools, active, pending = []) => {
         const sections: Record<string, unknown> = {};
-        view = { tools, active: [...active, CODEMODE] };
+        view = { tools, active: [...active, CODEMODE], pending };
         try {
             if (handler({ type: "before_agent_start", systemPromptOptions: { sections } }) !== undefined) incompatible();
         } finally {
@@ -322,7 +325,8 @@ class DiscoveryPresentation {
     /**
      * The `codemode` section without indirect tools, which find_tools and load_tools reach instead. Only the active
      * `direct` tools remain, each with its declaration. MCP tools lose their namespaces, so the MCP list after find_tools
-     * is the only mention of MCP servers, and the namespace heading no longer points to `api()`.
+     * is the only mention of MCP servers. Pending namespaces are omitted; find_tools waits for them. The namespace heading
+     * no longer points to `api()`.
      */
     private renderPairedSection(registry: Map<string, ToolInfo>, active: ReadonlySet<string>, suffix: string): string | undefined {
         const tools = [...registry.values()].filter(({ exposure }) => !isIndirect(exposure)).map((tool): SectionTool => {
@@ -342,7 +346,7 @@ class DiscoveryPresentation {
     ): ContextEventResult {
         // 2026-12-09 (Pi 1.9.0): the first callable tool wins a shared script key. Omit ambiguous listings, not executable tools.
         const warning = `Ambiguous codemode keys: ${[...keys].map((key) => `\`${key}\``).join(", ")}. Do not call these keys from scripts.`;
-        const section = this.builtins.renderNative([...registry.values()].filter(({ name }) => !ambiguous.has(name)), active);
+        const section = this.builtins.renderNative([...registry.values()].filter(({ name }) => !ambiguous.has(name)), active, this.pi.getPendingNamespaces());
         const messages = projectMessages(event.messages, (addition) => {
             const { tool } = addition;
             if (isBuiltinCodemode(tool)) {

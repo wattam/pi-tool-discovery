@@ -65,7 +65,6 @@ for (const mode of ["on", "only"] as const) {
         };
         await pi.ask();
         assertSummary(`- mixed-docs (default: codemode; overrides: direct): ${old}`, old);
-        assert.ok(JSON.stringify(pi.manager.getEntries()).includes("mcp_servers"), "standalone section remains in transcript");
         assert.ok(pi.api.getAllTools().some(({ name, exposure }) => name === "mcp__mixed_docs__read" && exposure === "deferred"));
         assertScriptValue(await pi.ask("codemode", script(`(await describeNamespace("mixed-docs")).description`)), old);
         if (mode === "only") {
@@ -125,6 +124,11 @@ for (const viaScript of [false, true]) {
             await eventually(() => pi.requests.length > 0);
             await eventually(() => notes.methods().includes("initialize") && docs.methods().includes("initialize"));
             assert.deepEqual(pi.classifierCalls, []);
+            if (viaScript) {
+                const section = codemodeSection(pi.requests[0]) ?? "";
+                assert.ok(section.includes(LOAD_GUIDE), section);
+                assert.doesNotMatch(section, /slow_(notes|docs)|connecting/);
+            }
             notes.release();
             await eventually(() => pi.api.getAllTools().some(({ name }) => name === "mcp__slow_notes__read"));
             assert.deepEqual(pi.classifierCalls, []);
@@ -138,6 +142,27 @@ for (const viaScript of [false, true]) {
         assert.equal(pi.classifierCalls.length, 1);
         assert.equal(pi.setters.mock.callCount(), 0);
         for (const server of [notes, docs]) assert.ok(!server.methods().includes("tools/call"));
+    });
+}
+
+for (const mode of ["on", "only"] as const) {
+    test(`lists a connecting MCP namespace in the collision section in ${mode} mode`, { timeout: 20_000 }, async (t) => {
+        const paths = workspace(t);
+        const notes = fakeMcp(paths, "slow-notes", { held: true });
+        writeJson(join(paths.agentDir, "mcp.json"), { mcpServers: { "slow-notes": { ...notes.config, exposure: "codemode" } } });
+        const collision = candidate("find-tools", "direct");
+        const pi = await startPi(t, { paths, mode, mcp: true, beforeDiscovery(api) {
+            api.registerTool(collision.definition);
+        } });
+        try {
+            await eventually(() => notes.methods().includes("initialize"));
+            await pi.ask();
+            const request = pi.requests.at(-1)!;
+            assert.ok(description(request, "codemode").includes("Ambiguous codemode keys: `find_tools`."));
+            assert.match(codemodeSection(request) ?? "", /slow_notes \(connecting: /);
+        } finally {
+            notes.release();
+        }
     });
 }
 

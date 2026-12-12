@@ -47,6 +47,7 @@ test("checks captured discovery definitions before registration and projection",
             return (api) => factory({
                 getSettings: () => api.getSettings(),
                 getActiveTools: () => api.getActiveTools(),
+                getPendingNamespaces: () => api.getPendingNamespaces(),
                 getAllTools: () => failure === "incomplete isolated catalog" && isolated
                     ? api.getAllTools().filter(({ name }) => name !== "load_tools") : api.getAllTools(),
                 registerTool(tool) {
